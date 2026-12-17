@@ -94,26 +94,38 @@ full desktop-mode system:
 - per-profile sidebar tab visibility;
 - optional **password protection** per mode;
 - a **privacy mode** that hides the preview photo and optionally the mode name;
-- an **isolated** mode with a separate browser session for its website logins.
+- an **isolated** mode with separate per-mode sessions for multiple browsers and Vesktop,
+  either for everything or for specific apps only.
 
 > [!NOTE]
 > The password is stored only as a salted PBKDF2-HMAC-SHA256 hash in
 > `profiles.json`; the plain password is never written to disk. The selector asks for it
 > before loading or applying a protected mode, and locks it again when the selector closes.
 
-Privacy mode replaces the wallpaper preview with a placeholder. Enabling **Hide name**
-also shows `----` instead of the mode name in the selector's previews and mode list.
+Privacy mode replaces the wallpaper preview with a placeholder and can show `----` instead
+of the mode name. If the mode is password-protected, entering the password unlocks the
+profile and reveals its real preview and name for that selector session. Without a
+password, privacy stays masked until you turn it off.
 
-Isolated mode gives each mode its own browser profile, including cookies and website
+Isolated mode gives each mode its own app profiles, including cookies, settings and
 sessions. For example, you can stay logged into your usual Google/Reddit accounts in
-regular modes, then switch to an isolated mode and log into different accounts there.
-The isolated browser data lives in the mode's folder under `isolated/browser/`, so it
-persists when you switch back and forth. Zen/Firefox/LibreWolf use a separate
-`--profile` directory; Chromium-based browsers use a separate `--user-data-dir`.
-The Hyprland browser shortcut, application launchers and `xdg-open` links all go through
-`~/.config/hypr/custom/scripts/browser-mode.sh`, which only isolates launches while the
-active mode has **Isolated** enabled. Regular modes always use your normal browser
-session.
+regular modes, then switch to an isolated mode and use different accounts there. The
+selector's **Isolated** section has:
+
+- **Everything** — isolate all supported apps (the default);
+- or turn **Everything** off and pick individual targets: **All browsers**, each detected
+  browser separately (Zen, Firefox, LibreWolf, Chrome, Chromium, Brave, Edge, Opera,
+  Vivaldi…), and **Vesktop**.
+
+Each browser gets its own isolated data directory under
+`isolated/browser/<browser>/`: Firefox-family browsers use a separate `--profile`
+directory, while Chromium-based browsers use a separate `--user-data-dir`. Vesktop uses
+`isolated/vesktop/` via `VENCORD_USER_DATA_DIR` and Electron's `--user-data-dir`, allowing
+a separate Discord account simultaneously with your normal Vesktop. The Hyprland browser
+shortcut, application launchers and `xdg-open` links all go through
+`~/.config/hypr/custom/scripts/browser-mode.sh` and `vesktop-mode.sh`, which only isolate
+the apps enabled for the active mode. Regular modes always use your normal browser and
+Vesktop sessions.
 
 Profiles are stored in:
 
@@ -132,7 +144,10 @@ All media owned by a profile lives together under:
     ├── spotifast/
     ├── notifications/
     └── isolated/
-        └── browser/
+        ├── browser/
+        │   ├── <browser>/
+        │   └── ...
+        └── vesktop/
 ```
 
 The mode selector creates these folders automatically. Keeping a complete profile in one

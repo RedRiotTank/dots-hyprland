@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Launch a browser, using a separate browser profile when the active desktop
-# mode has the "isolated" flag enabled. Otherwise, behave like a normal launch.
+# mode enables isolation for this browser (or for all apps).
 #
 # Usage:
 #   browser-mode.sh [URL ...]
 #   browser-mode.sh --exec /path/to/browser [ARGS ...]
 #
-# The "isolated" profile data lives inside the desktop mode's resource folder:
-#   ~/.local/share/redOpinion_IlogicalImpulse/<profile-id>/isolated/browser/
+# The isolated browser data lives inside the desktop mode's resource folder:
+#   ~/.local/share/redOpinion_IlogicalImpulse/<profile-id>/isolated/browser/<browser>/
 set -euo pipefail
 
 PROFILES_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/illogical-impulse/profiles.json"
@@ -27,7 +27,7 @@ if [[ "${1:-}" == "--exec" ]]; then
     browser_args=("$@")
 else
     browser_args=("$@")
-    for candidate in google-chrome-stable zen-browser firefox brave chromium microsoft-edge-stable opera librewolf; do
+    for candidate in google-chrome-stable zen-browser firefox brave-browser brave chromium microsoft-edge-stable opera librewolf vivaldi-stable floorp; do
         if command -v "$candidate" >/dev/null 2>&1; then
             browser_binary="$(command -v "$candidate")"
             break
@@ -47,10 +47,46 @@ if [[ ! -x "$browser_binary" ]]; then
     fi
 fi
 
+binary_name="$(basename "$browser_binary")"
+slug=""
+family=""
+
+case "$binary_name" in
+    zen-bin|zen-browser|zen)
+        slug="zen"; family="firefox" ;;
+    firefox|firefox-bin)
+        slug="firefox"; family="firefox" ;;
+    librewolf|librewolf-bin)
+        slug="librewolf"; family="firefox" ;;
+    floorp|floorp-bin)
+        slug="floorp"; family="firefox" ;;
+    waterfox*)
+        slug="waterfox"; family="firefox" ;;
+    google-chrome*|chrome)
+        slug="chrome"; family="chromium" ;;
+    chromium*)
+        slug="chromium"; family="chromium" ;;
+    brave*)
+        slug="brave"; family="chromium" ;;
+    microsoft-edge*|msedge*)
+        slug="edge"; family="chromium" ;;
+    opera*)
+        slug="opera"; family="chromium" ;;
+    vivaldi*)
+        slug="vivaldi"; family="chromium" ;;
+    *)
+        case "$binary_name" in
+            *chrom*|*chrome*|*edge*|*brave*|*opera*|*vivaldi*) family="chromium" ;;
+            *) family="firefox" ;;
+        esac
+        slug="$(printf '%s' "$binary_name" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-')"
+        ;;
+esac
+
 profile_id="-"
 isolated="false"
 if [[ -f "$PROFILES_FILE" ]] && command -v python3 >/dev/null 2>&1; then
-    pair="$(python3 - "$PROFILES_FILE" <<'PY'
+    result="$(python3 - "$PROFILES_FILE" "browser:$slug" <<'PY'
 import json
 import sys
 
@@ -59,12 +95,27 @@ try:
         data = json.load(handle)
     active = str(data.get("active") or "")
     profile = data.get("profiles", {}).get(active, {})
-    print(active or "-", "true" if profile.get("isolated") else "false")
+    target = sys.argv[2]
+    should_isolate = bool(profile.get("isolated", False))
+    if should_isolate and not profile.get("isolateAll", True):
+        raw_targets = profile.get("isolatedTargets")
+        if raw_targets is None:
+            targets = ["browsers", "vesktop"]
+        elif isinstance(raw_targets, list):
+            targets = [str(item).strip() for item in raw_targets if str(item).strip()]
+        else:
+            targets = ["browsers", "vesktop"]
+        should_isolate = (
+            "all" in targets
+            or target in targets
+            or (target.startswith("browser:") and "browsers" in targets)
+        )
+    print(active or "-", "true" if should_isolate else "false")
 except Exception:
     print("- false")
 PY
 )"
-    read -r profile_id isolated <<<"$pair"
+    read -r profile_id isolated <<<"$result"
 fi
 
 # Regular profiles (and the missing-profile case) use the normal browser
@@ -73,17 +124,6 @@ if [[ "$isolated" != "true" || "$profile_id" == "-" || -z "$profile_id" ]]; then
     exec "$browser_binary" "${browser_args[@]}"
 fi
 
-binary_name="$(basename "$browser_binary")"
-case "$binary_name" in
-    google-chrome*|chrome*|chromium*|brave*|microsoft-edge*|msedge*|opera*|vivaldi*)
-        family="chromium"
-        ;;
-    *)
-        family="firefox"
-        ;;
-esac
-
-slug="$(printf '%s' "$binary_name" | tr -c 'A-Za-z0-9._-' '-')"
 session_dir="$DATA_ROOT/$profile_id/isolated/browser/$slug"
 mkdir -p "$session_dir"
 

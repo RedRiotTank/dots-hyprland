@@ -10,8 +10,9 @@ Item {
     property var profile: null
     property bool compact: false
     property real radius: Appearance.rounding.normal
-    readonly property bool hidePhoto: root.profile?.privacy === true
-    readonly property bool hideName: root.hidePhoto && root.profile?.privacyHideName === true
+    property bool privacyMasked: false
+    readonly property bool hidePhoto: root.privacyMasked
+    readonly property bool hideName: root.privacyMasked && root.profile?.privacyHideName === true
     readonly property string displayName: root.hideName ? "----" : (root.profile?.name ?? "Mode")
 
     implicitHeight: root.compact ? 76 : 240

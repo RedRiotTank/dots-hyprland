@@ -9,6 +9,7 @@ Singleton {
     id: root
 
     property var profileList: []
+    property var availableApps: ({ browsers: [], vesktop: false })
     property string activeId: ""
     readonly property var activeProfile: root.profileList.find(profile => profile.id === root.activeId) ?? null
     readonly property string helperPath: `${Quickshell.env("HOME")}/.config/hypr/custom/scripts/profiles.py`
@@ -306,9 +307,11 @@ Singleton {
                     // Set the active id first so the first profileListChanged
                     // handler selects the active profile instead of the first.
                     root.activeId = parsed.active ?? "";
+                    root.availableApps = parsed.available ?? ({ browsers: [], vesktop: false });
                     root.profileList = parsed.profiles ?? [];
                 } catch (error) {
                     root.profileList = [];
+                    root.availableApps = ({ browsers: [], vesktop: false });
                     root.activeId = "";
                 }
             }

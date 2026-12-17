@@ -80,9 +80,15 @@ Item {
         return !root.profileLocked(profile) || root.unlockedIds[profile.id] === true;
     }
 
+    function isPrivacyMasked(profile) {
+        if (!profile || profile.privacy !== true) return false;
+        if (profile.hasPassword === true && root.unlockedIds[profile.id] === true) return false;
+        return true;
+    }
+
     function profileDisplayName(profile) {
         if (!profile) return "";
-        if (profile.privacy === true && profile.privacyHideName === true) return "----";
+        if (root.isPrivacyMasked(profile) && profile.privacyHideName === true) return "----";
         return profile.name ?? "";
     }
 
@@ -309,6 +315,70 @@ Item {
     function setDraftTab(key, value) {
         const tabs = Object.assign({}, root.draft?.tabs ?? {}, { [key]: value });
         root.updateDraft({ tabs: tabs });
+    }
+
+    function draftTargets() {
+        const targets = root.draft?.isolatedTargets;
+        return Array.isArray(targets) ? targets.slice() : [];
+    }
+
+    function draftIsolateAll() {
+        return root.draft?.isolateAll !== false;
+    }
+
+    function hasIsolatedTarget(target) {
+        return root.draftTargets().includes(target);
+    }
+
+    function browserIsolated(browserId) {
+        const targets = root.draftTargets();
+        return targets.includes("browsers") || targets.includes("browser:" + browserId);
+    }
+
+    function allBrowsersIsolated() {
+        const browsers = ProfileManager.availableApps?.browsers ?? [];
+        if (browsers.length === 0) return root.hasIsolatedTarget("browsers");
+        return browsers.every(browser => root.browserIsolated(browser.id));
+    }
+
+    function toggleIsolatedTarget(target) {
+        const targets = root.draftTargets();
+        const index = targets.indexOf(target);
+        if (index >= 0) targets.splice(index, 1);
+        else targets.push(target);
+        root.updateDraft({ isolatedTargets: targets });
+    }
+
+    function toggleAllBrowsers() {
+        const browsers = ProfileManager.availableApps?.browsers ?? [];
+        const allSelected = root.allBrowsersIsolated();
+        let targets = root.draftTargets().filter(target => target !== "browsers" && !target.startsWith("browser:"));
+        if (!allSelected) {
+            if (browsers.length > 0) {
+                for (const browser of browsers) targets.push("browser:" + browser.id);
+            } else {
+                targets.push("browsers");
+            }
+        }
+        root.updateDraft({ isolatedTargets: targets });
+    }
+
+    function toggleBrowserIsolation(browserId) {
+        const browsers = ProfileManager.availableApps?.browsers ?? [];
+        let targets = root.draftTargets();
+        if (targets.includes("browsers")) {
+            targets = targets.filter(target => target !== "browsers");
+            for (const browser of browsers) {
+                const key = "browser:" + browser.id;
+                if (browser.id !== browserId && !targets.includes(key)) targets.push(key);
+            }
+        } else {
+            const key = "browser:" + browserId;
+            const index = targets.indexOf(key);
+            if (index >= 0) targets.splice(index, 1);
+            else targets.push(key);
+        }
+        root.updateDraft({ isolatedTargets: targets });
     }
 
     function saveDraft(callback) {
@@ -730,6 +800,7 @@ Item {
                                     radius: Appearance.rounding.small
                                     compact: true
                                     profile: profileCard.modelData
+                                    privacyMasked: root.isPrivacyMasked(profileCard.modelData)
                                 }
 
                                 ColumnLayout {
@@ -823,6 +894,7 @@ Item {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 160
                         profile: root.draft
+                        privacyMasked: root.isPrivacyMasked(root.draft)
                     }
 
                     StyledText {
@@ -868,12 +940,6 @@ Item {
                             enabled: root.draft?.privacy === true
                             onClicked: root.updateDraft({ privacyHideName: !(root.draft?.privacyHideName === true) })
                         }
-                        ToggleChip {
-                            label: Translation.tr("Isolated")
-                            iconName: "shield"
-                            value: root.draft?.isolated === true
-                            onClicked: root.updateDraft({ isolated: !(root.draft?.isolated === true) })
-                        }
                         ActionChip {
                             label: root.draft?.hasPassword === true ? Translation.tr("Change password") : Translation.tr("Set password")
                             iconName: "key"
@@ -888,7 +954,71 @@ Item {
                     }
                     StyledText {
                         Layout.fillWidth: true
-                        text: Translation.tr("Privacy hides the preview photo and can mask the mode name. Isolated gives this mode its own browser session, separate from your normal logins.")
+                        text: Translation.tr("Privacy masks the preview and name while locked. Entering the password reveals them, or toggle Privacy off to keep them visible without a password.")
+                        color: Appearance.colors.colSubtext
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                        wrapMode: Text.Wrap
+                    }
+
+                    StyledText {
+                        text: Translation.tr("Isolated")
+                        color: Appearance.colors.colSubtext
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        ToggleChip {
+                            label: Translation.tr("Isolated")
+                            iconName: "shield"
+                            value: root.draft?.isolated === true
+                            onClicked: root.updateDraft({ isolated: !(root.draft?.isolated === true) })
+                        }
+                        ToggleChip {
+                            visible: root.draft?.isolated === true
+                            label: Translation.tr("Everything")
+                            iconName: "select_all"
+                            value: root.draftIsolateAll()
+                            onClicked: root.updateDraft({ isolateAll: !root.draftIsolateAll() })
+                        }
+                    }
+                    Flow {
+                        visible: root.draft?.isolated === true && !root.draftIsolateAll()
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        ToggleChip {
+                            visible: (ProfileManager.availableApps?.browsers ?? []).length > 0
+                            label: Translation.tr("All browsers")
+                            iconName: "public"
+                            value: root.allBrowsersIsolated()
+                            onClicked: root.toggleAllBrowsers()
+                        }
+                        ToggleChip {
+                            visible: ProfileManager.availableApps?.vesktop === true
+                            label: "Vesktop"
+                            iconName: "forum"
+                            value: root.hasIsolatedTarget("vesktop")
+                            onClicked: root.toggleIsolatedTarget("vesktop")
+                        }
+                        Repeater {
+                            model: ProfileManager.availableApps?.browsers ?? []
+                            delegate: ToggleChip {
+                                required property var modelData
+                                label: modelData.name
+                                iconName: "language"
+                                value: root.browserIsolated(modelData.id)
+                                onClicked: root.toggleBrowserIsolation(modelData.id)
+                            }
+                        }
+                    }
+                    StyledText {
+                        visible: root.draft?.isolated === true
+                        Layout.fillWidth: true
+                        text: root.draftIsolateAll()
+                            ? Translation.tr("Everything: supported apps use separate per-mode data and logins.")
+                            : Translation.tr("Only the selected apps use separate per-mode data and logins.")
                         color: Appearance.colors.colSubtext
                         font.pixelSize: Appearance.font.pixelSize.smaller
                         wrapMode: Text.Wrap

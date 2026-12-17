@@ -73,19 +73,33 @@ VESKTOP_BLOCK_END = "/* <<< illogical-impulse vesktop background <<< */"
 SPOTIFAST_APP_DIR = HOME / ".config" / "spotifast"
 SPOTIFAST_BACKGROUND_FILE = SPOTIFAST_APP_DIR / "background-image"
 BROWSER_WRAPPER = HOME / ".config" / "hypr" / "custom" / "scripts" / "browser-mode.sh"
+VESKTOP_WRAPPER = HOME / ".config" / "hypr" / "custom" / "scripts" / "vesktop-mode.sh"
 USER_APPLICATIONS_DIR = HOME / ".local" / "share" / "applications"
-BROWSER_DESKTOP_FILES = (
-    "zen.desktop",
-    "firefox.desktop",
-    "librewolf.desktop",
-    "google-chrome.desktop",
-    "chromium.desktop",
-    "brave-browser.desktop",
-    "microsoft-edge.desktop",
-    "opera.desktop",
-    "vivaldi-stable.desktop",
+SYSTEM_APPLICATION_DIRS = (
+    Path("/usr/share/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/var/lib/flatpak/exports/share/applications"),
 )
-BROWSER_DESKTOP_MARKER = "# Managed by illogical-impulse desktop modes (isolated browser sessions)."
+# (desktop file, isolation id, display name). The isolation id must match the
+# slug used by browser-mode.sh so the per-browser target selection works.
+BROWSER_DESKTOPS = (
+    ("zen.desktop", "zen", "Zen Browser"),
+    ("firefox.desktop", "firefox", "Firefox"),
+    ("librewolf.desktop", "librewolf", "LibreWolf"),
+    ("google-chrome.desktop", "chrome", "Google Chrome"),
+    ("chromium.desktop", "chromium", "Chromium"),
+    ("brave-browser.desktop", "brave", "Brave"),
+    ("microsoft-edge.desktop", "edge", "Microsoft Edge"),
+    ("opera.desktop", "opera", "Opera"),
+    ("vivaldi-stable.desktop", "vivaldi", "Vivaldi"),
+    ("floorp.desktop", "floorp", "Floorp"),
+    ("waterfox.desktop", "waterfox", "Waterfox"),
+)
+BROWSER_DESKTOP_FILES = tuple(item[0] for item in BROWSER_DESKTOPS)
+VESKTOP_DESKTOP_FILES = ("vesktop.desktop", "vesktop-bin.desktop", "discord.desktop")
+APP_DESKTOP_MARKER = "# Managed by illogical-impulse desktop modes (isolated app sessions)."
+LEGACY_BROWSER_DESKTOP_MARKER = "# Managed by illogical-impulse desktop modes (isolated browser sessions)."
+DEFAULT_ISOLATED_TARGETS = ["browsers", "vesktop"]
 
 TAB_KEYS = ("ai", "translator", "anime", "social", "lyrics")
 DEFAULT_TABS = {key: True for key in TAB_KEYS}
@@ -370,31 +384,35 @@ def resolve_vesktop_background(profile_id: str, current: str) -> str:
     return resolve_media(profile_paths(profile_id)["vesktop"], current)
 
 
-def ensure_vesktop_theme_link() -> bool:
+def ensure_vesktop_theme_link_at(themes_dir: Path, link: Path) -> bool:
     """Expose the profile root to Vencord's vencord:// theme protocol."""
     try:
-        VESKTOP_THEMES_DIR.mkdir(parents=True, exist_ok=True)
+        themes_dir.mkdir(parents=True, exist_ok=True)
         target = PROFILE_ROOT.resolve()
         PROFILE_ROOT.mkdir(parents=True, exist_ok=True)
-        if VESKTOP_THEME_LINK.is_symlink():
-            if VESKTOP_THEME_LINK.resolve() == target:
+        if link.is_symlink():
+            if link.resolve() == target:
                 return True
-            VESKTOP_THEME_LINK.unlink()
-        elif VESKTOP_THEME_LINK.exists():
+            link.unlink()
+        elif link.exists():
             return False
-        VESKTOP_THEME_LINK.symlink_to(target, target_is_directory=True)
+        link.symlink_to(target, target_is_directory=True)
         return True
     except OSError:
         return False
 
 
-def vesktop_image_url(image: str) -> str:
+def ensure_vesktop_theme_link() -> bool:
+    return ensure_vesktop_theme_link_at(VESKTOP_THEMES_DIR, VESKTOP_THEME_LINK)
+
+
+def vesktop_image_url(image: str, themes_dir: Path | None = None, theme_link: Path | None = None) -> str:
     """Build a URL that Vencord can load from its theme protocol.
 
     Electron blocks plain file:// images from the Discord origin. Vencord
-    serves files under ~/.config/vesktop/themes through vencord://, so the
-    profile root is exposed with a symlink. Data URLs are a fallback for
-    filesystems where symlinks are unavailable.
+    serves files under <app-dir>/themes through vencord://, so the profile
+    root is exposed with a symlink. Data URLs are a fallback for filesystems
+    where symlinks are unavailable.
     """
     path = Path(image)
     try:
@@ -402,7 +420,12 @@ def vesktop_image_url(image: str) -> str:
     except (OSError, ValueError):
         relative = path.name
 
-    if ensure_vesktop_theme_link():
+    linked = (
+        ensure_vesktop_theme_link_at(themes_dir, theme_link)
+        if themes_dir is not None and theme_link is not None
+        else ensure_vesktop_theme_link()
+    )
+    if linked:
         return "vencord:///themes/ii-vesktop-backgrounds/" + urllib.parse.quote(relative)
 
     mime = mimetypes.guess_type(path.name)[0] or "image/png"
@@ -418,45 +441,44 @@ def strip_vesktop_block(content: str) -> str:
     return pattern.sub("", content)
 
 
-def ensure_vesktop_quickcss_enabled() -> None:
+def ensure_vesktop_quickcss_enabled(settings_file: Path = VESKTOP_SETTINGS_FILE) -> None:
     """Vencord must have QuickCSS enabled for the managed block to load."""
-    if not VESKTOP_SETTINGS_FILE.is_file():
+    if not settings_file.is_file():
         return
     try:
-        data = json.loads(VESKTOP_SETTINGS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
     if not isinstance(data, dict) or data.get("useQuickCss") is True:
         return
     data["useQuickCss"] = True
-    save_json(VESKTOP_SETTINGS_FILE, data)
+    save_json(settings_file, data)
 
 
-def update_vesktop(profile: dict) -> None:
-    """Write or remove the managed QuickCSS block for a profile.
-
-    Only the block between the markers is touched, so user CSS and themes are
-    preserved. Vencord watches quickCss.css and applies the change live.
-    """
-    if not VESKTOP_APP_DIR.is_dir():
-        return
+def update_vesktop_dir(app_dir: Path, profile: dict) -> None:
+    """Write or remove the managed QuickCSS block for one Vesktop data dir."""
+    settings_dir = app_dir / "settings"
+    quick_css = settings_dir / "quickCss.css"
+    settings_file = settings_dir / "settings.json"
+    themes_dir = app_dir / "themes"
+    theme_link = themes_dir / "ii-vesktop-backgrounds"
 
     image = ""
     if profile.get("vesktopBackgroundEnabled", True):
         image = resolve_vesktop_background(profile.get("id", ""), profile.get("vesktopBackground") or "")
-    if not image and not VESKTOP_QUICK_CSS.exists():
+    if not image and not quick_css.exists():
         return
 
     content = ""
-    if VESKTOP_QUICK_CSS.is_file():
+    if quick_css.is_file():
         try:
-            content = VESKTOP_QUICK_CSS.read_text(encoding="utf-8")
+            content = quick_css.read_text(encoding="utf-8")
         except OSError:
             content = ""
     content = strip_vesktop_block(content)
 
     if image:
-        url = vesktop_image_url(image)
+        url = vesktop_image_url(image, themes_dir, theme_link)
         block = "\n".join([
             VESKTOP_BLOCK_START,
             "/* Managed by illogical-impulse desktop modes. Do not edit inside the markers. */",
@@ -482,12 +504,24 @@ def update_vesktop(profile: dict) -> None:
     else:
         content = content.rstrip() + ("\n" if content.strip() else "")
 
-    ensure_vesktop_quickcss_enabled()
+    ensure_vesktop_quickcss_enabled(settings_file)
     try:
-        VESKTOP_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-        VESKTOP_QUICK_CSS.write_text(content, encoding="utf-8")
+        settings_dir.mkdir(parents=True, exist_ok=True)
+        quick_css.write_text(content, encoding="utf-8")
     except OSError:
         pass
+
+
+def update_vesktop(profile: dict) -> None:
+    """Apply the managed Vesktop background to the normal and isolated data dirs."""
+    if not VESKTOP_APP_DIR.is_dir() and not profile_isolates(profile, "vesktop"):
+        return
+    update_vesktop_dir(VESKTOP_APP_DIR, profile)
+    if profile_isolates(profile, "vesktop"):
+        profile_id = profile.get("id", "")
+        if profile_id:
+            isolated_dir = profile_paths(profile_id)["profile"] / "isolated" / "vesktop"
+            update_vesktop_dir(isolated_dir, profile)
 
 
 def resolve_spotifast_background(profile_id: str, current: str) -> str:
@@ -554,6 +588,33 @@ def normalize_number(value, fallback: float) -> float:
         return fallback
 
 
+def normalize_isolated_targets(value) -> list[str]:
+    if value is None:
+        return list(DEFAULT_ISOLATED_TARGETS)
+    if not isinstance(value, list):
+        return list(DEFAULT_ISOLATED_TARGETS)
+    result = []
+    for item in value:
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if cleaned and cleaned not in result:
+                result.append(cleaned)
+    return result
+
+
+def profile_isolates(profile: dict, target: str) -> bool:
+    if not profile.get("isolated", False):
+        return False
+    if profile.get("isolateAll", True):
+        return True
+    targets = normalize_isolated_targets(profile.get("isolatedTargets"))
+    if "all" in targets or target in targets:
+        return True
+    if target.startswith("browser:") and "browsers" in targets:
+        return True
+    return False
+
+
 def hash_password(password: str) -> str:
     """Return a salted PBKDF2 hash; the plain password is never stored."""
     salt = secrets.token_bytes(16)
@@ -614,9 +675,9 @@ def _desktop_exec_quote(arg: str) -> str:
     return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _rewrite_desktop_exec(content: str) -> str:
-    """Point a browser desktop file at browser-mode.sh while preserving actions."""
-    wrapper = str(BROWSER_WRAPPER)
+def _rewrite_desktop_exec(content: str, wrapper_path: Path) -> str:
+    """Point an application desktop file at an isolation wrapper, keeping actions."""
+    wrapper = str(wrapper_path)
     output = []
     for line in content.splitlines():
         if line.startswith("Exec="):
@@ -642,62 +703,67 @@ def _rewrite_desktop_exec(content: str) -> str:
     return "\n".join(output) + ("\n" if content.endswith("\n") else "")
 
 
-def ensure_browser_launchers() -> list[str]:
+def ensure_app_launchers() -> list[str]:
     """Install per-user desktop overrides so xdg-open/launchers use isolation.
 
-    Browsers are only actually isolated when the active desktop mode has
-    ``isolated`` enabled; otherwise browser-mode.sh launches them normally.
-    Existing user-owned desktop files are never overwritten.
+    Browsers and Vesktop are only actually isolated when the active desktop
+    mode enables isolation for them; otherwise the wrappers launch them
+    normally. Existing user-owned desktop files are never overwritten.
     """
-    if not BROWSER_WRAPPER.is_file():
-        return []
-    system_dirs = [
-        Path("/usr/share/applications"),
-        Path("/usr/local/share/applications"),
-        Path("/var/lib/flatpak/exports/share/applications"),
-    ]
+    wrappers = {
+        "browsers": BROWSER_WRAPPER,
+        "vesktop": VESKTOP_WRAPPER,
+    }
+    desktop_groups = {
+        "browsers": BROWSER_DESKTOP_FILES,
+        "vesktop": VESKTOP_DESKTOP_FILES,
+    }
     written = []
     try:
         USER_APPLICATIONS_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
         return []
 
-    for desktop_name in BROWSER_DESKTOP_FILES:
-        target = USER_APPLICATIONS_DIR / desktop_name
-        existing = ""
-        if target.exists():
+    for group, desktop_names in desktop_groups.items():
+        wrapper = wrappers[group]
+        if not wrapper.is_file():
+            continue
+        for desktop_name in desktop_names:
+            target = USER_APPLICATIONS_DIR / desktop_name
+            existing = ""
+            if target.exists():
+                try:
+                    existing = target.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if APP_DESKTOP_MARKER not in existing and LEGACY_BROWSER_DESKTOP_MARKER not in existing:
+                    continue
+
+            source = None
+            for folder in SYSTEM_APPLICATION_DIRS:
+                candidate = folder / desktop_name
+                if candidate.is_file():
+                    source = candidate
+                    break
+            if source is None:
+                continue
             try:
-                existing = target.read_text(encoding="utf-8")
+                source_text = source.read_text(encoding="utf-8")
             except OSError:
                 continue
-            if BROWSER_DESKTOP_MARKER not in existing:
+            if "\nExec=" not in "\n" + source_text:
                 continue
-
-        source = None
-        for folder in system_dirs:
-            candidate = folder / desktop_name
-            if candidate.is_file():
-                source = candidate
-                break
-        if source is None:
-            continue
-        try:
-            source_text = source.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if "\nExec=" not in "\n" + source_text:
-            continue
-        rewritten = _rewrite_desktop_exec(source_text)
-        if rewritten == source_text:
-            continue
-        new_content = BROWSER_DESKTOP_MARKER + "\n" + rewritten
-        if existing == new_content:
-            continue
-        try:
-            target.write_text(new_content, encoding="utf-8")
-            written.append(str(target))
-        except OSError:
-            continue
+            rewritten = _rewrite_desktop_exec(source_text, wrapper)
+            if rewritten == source_text:
+                continue
+            new_content = APP_DESKTOP_MARKER + "\n" + rewritten
+            if existing == new_content:
+                continue
+            try:
+                target.write_text(new_content, encoding="utf-8")
+                written.append(str(target))
+            except OSError:
+                continue
 
     if written and shutil.which("update-desktop-database"):
         subprocess.run(
@@ -707,6 +773,27 @@ def ensure_browser_launchers() -> list[str]:
             check=False,
         )
     return written
+
+
+def available_apps() -> dict:
+    """Describe installed isolation targets for the mode selector UI."""
+    browsers = []
+    seen_ids = set()
+    for desktop_name, browser_id, display_name in BROWSER_DESKTOPS:
+        if browser_id in seen_ids:
+            continue
+        if any((folder / desktop_name).is_file() for folder in SYSTEM_APPLICATION_DIRS):
+            seen_ids.add(browser_id)
+            browsers.append({
+                "id": browser_id,
+                "name": display_name,
+                "desktop": desktop_name,
+            })
+    vesktop = bool(
+        shutil.which("vesktop")
+        or any((folder / name).is_file() for folder in SYSTEM_APPLICATION_DIRS for name in VESKTOP_DESKTOP_FILES)
+    )
+    return {"browsers": browsers, "vesktop": vesktop}
 
 
 def normalize_stickers(stickers) -> dict:
@@ -852,6 +939,8 @@ def normalize_profile(profile_id: str, profile: dict) -> dict:
         "privacy": privacy,
         "privacyHideName": privacy and bool(profile.get("privacyHideName", False)),
         "isolated": bool(profile.get("isolated", False)),
+        "isolateAll": bool(profile.get("isolateAll", True)),
+        "isolatedTargets": normalize_isolated_targets(profile.get("isolatedTargets")),
         "wallpaperFolder": folder,
         "wallpaper": wallpaper,
         "preview": wallpaper,
@@ -983,6 +1072,7 @@ def list_payload(data: dict) -> dict:
             profile_payload(data["profiles"][profile_id])
             for profile_id in sorted(data["profiles"])
         ],
+        "available": available_apps(),
     }
 
 
@@ -1043,7 +1133,7 @@ def apply_profile(data: dict, profile_id: str, run_switchwall: bool = True) -> d
     update_vesktop(profile)
     update_spotifast(profile)
     write_stickers_to_states(profile)
-    ensure_browser_launchers()
+    ensure_app_launchers()
     wallpaper = profile.get("wallpaper", "")
     if run_switchwall and wallpaper and Path(wallpaper).is_file() and SWITCHWALL.is_file():
         subprocess.run(
@@ -1094,9 +1184,11 @@ def update_profile(data: dict, profile_id: str, patch: dict) -> dict:
             profile[key] = patch[key]
     if isinstance(patch.get("wallpaper"), str):
         profile["wallpaper"] = patch["wallpaper"]
-    for key in ("floatingImages", "weebPolicy", "coloredIcons", "privacy", "privacyHideName", "isolated"):
+    for key in ("floatingImages", "weebPolicy", "coloredIcons", "privacy", "privacyHideName", "isolated", "isolateAll"):
         if key in patch:
             profile[key] = bool(patch[key])
+    if "isolatedTargets" in patch:
+        profile["isolatedTargets"] = normalize_isolated_targets(patch["isolatedTargets"])
     if "wallpaperInterval" in patch:
         try:
             profile["wallpaperInterval"] = max(0, int(patch["wallpaperInterval"]))
@@ -1113,7 +1205,7 @@ def update_profile(data: dict, profile_id: str, patch: dict) -> dict:
     if data.get("active") == profile_id:
         update_vesktop(profile)
         update_spotifast(profile)
-    ensure_browser_launchers()
+    ensure_app_launchers()
     return profile
 
 
@@ -1405,8 +1497,8 @@ def main() -> None:
         elif command == "rotate-wallpaper":
             profile = rotate_wallpaper(data, sys.argv[2] if len(sys.argv) > 2 else None)
             print(json.dumps(profile_payload(profile), ensure_ascii=False))
-        elif command == "sync-browser-launchers":
-            launchers = ensure_browser_launchers()
+        elif command in ("sync-browser-launchers", "sync-app-launchers"):
+            launchers = ensure_app_launchers()
             print(json.dumps({"ok": True, "launchers": launchers}, ensure_ascii=False))
         else:
             raise ValueError(f"Unknown command: {command}")
