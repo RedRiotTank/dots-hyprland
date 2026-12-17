@@ -91,7 +91,29 @@ full desktop-mode system:
 - floating-image visibility;
 - colored or flat sidebar icons;
 - terminal greeting style (`pokemon-colorscripts` or CachyOS `fastfetch`);
-- per-profile sidebar tab visibility.
+- per-profile sidebar tab visibility;
+- optional **password protection** per mode;
+- a **privacy mode** that hides the preview photo and optionally the mode name;
+- an **isolated** mode with a separate browser session for its website logins.
+
+> [!NOTE]
+> The password is stored only as a salted PBKDF2-HMAC-SHA256 hash in
+> `profiles.json`; the plain password is never written to disk. The selector asks for it
+> before loading or applying a protected mode, and locks it again when the selector closes.
+
+Privacy mode replaces the wallpaper preview with a placeholder. Enabling **Hide name**
+also shows `----` instead of the mode name in the selector's previews and mode list.
+
+Isolated mode gives each mode its own browser profile, including cookies and website
+sessions. For example, you can stay logged into your usual Google/Reddit accounts in
+regular modes, then switch to an isolated mode and log into different accounts there.
+The isolated browser data lives in the mode's folder under `isolated/browser/`, so it
+persists when you switch back and forth. Zen/Firefox/LibreWolf use a separate
+`--profile` directory; Chromium-based browsers use a separate `--user-data-dir`.
+The Hyprland browser shortcut, application launchers and `xdg-open` links all go through
+`~/.config/hypr/custom/scripts/browser-mode.sh`, which only isolates launches while the
+active mode has **Isolated** enabled. Regular modes always use your normal browser
+session.
 
 Profiles are stored in:
 
@@ -108,7 +130,9 @@ All media owned by a profile lives together under:
     ├── stickers/
     ├── vesktop/
     ├── spotifast/
-    └── notifications/
+    ├── notifications/
+    └── isolated/
+        └── browser/
 ```
 
 The mode selector creates these folders automatically. Keeping a complete profile in one

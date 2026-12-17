@@ -14,6 +14,7 @@ Singleton {
     readonly property string helperPath: `${Quickshell.env("HOME")}/.config/hypr/custom/scripts/profiles.py`
 
     property var pendingAction: null
+    property var pendingSecretAction: null
 
     Timer {
         id: tabsSaveTimer
@@ -158,6 +159,50 @@ Singleton {
         });
     }
 
+    function runSecretAction(args, secret, callback) {
+        if (secretProcess.running) {
+            root.pendingSecretAction = { args: args, secret: secret, callback: callback };
+            return;
+        }
+        secretProcess.currentCallback = callback;
+        secretProcess.pendingSecret = secret;
+        secretProcess.secretWritten = false;
+        secretProcess.stdinEnabled = true;
+        secretProcess.command = ["python3", root.helperPath].concat(args);
+        secretProcess.running = true;
+    }
+
+    function verifyPassword(profileId, password, callback) {
+        root.runSecretAction(["verify-password", profileId], password, (text, exitCode) => {
+            let valid = false;
+            try {
+                const parsed = JSON.parse(text);
+                valid = parsed?.valid === true;
+            } catch (error) {
+                valid = false;
+            }
+            if (callback) callback(valid, exitCode);
+        });
+    }
+
+    function setProfilePassword(profileId, password, callback) {
+        root.runSecretAction(["set-password", profileId], password, (text, exitCode) => {
+            let updated = null;
+            try { updated = JSON.parse(text); } catch (error) { updated = null; }
+            if (updated && !updated.error) root.replaceLocalProfile(updated);
+            if (callback) callback(updated, exitCode);
+        });
+    }
+
+    function clearProfilePassword(profileId, callback) {
+        root.runAction(["clear-password", profileId], (text, exitCode) => {
+            let updated = null;
+            try { updated = JSON.parse(text); } catch (error) { updated = null; }
+            if (updated && !updated.error) root.replaceLocalProfile(updated);
+            if (callback) callback(updated, exitCode);
+        });
+    }
+
     function deleteProfile(profileId, callback) {
         root.runAction(["delete", profileId], (text, exitCode) => {
             let remaining = null;
@@ -266,6 +311,40 @@ Singleton {
                     root.profileList = [];
                     root.activeId = "";
                 }
+            }
+        }
+    }
+
+    Process {
+        id: secretProcess
+        running: false
+        stdinEnabled: false
+        property var currentCallback: null
+        property string pendingSecret: ""
+        property bool secretWritten: false
+        command: ["python3", root.helperPath, "list"]
+        stdout: StdioCollector {
+            id: secretOutput
+        }
+        onRunningChanged: {
+            if (secretProcess.running && !secretProcess.secretWritten) {
+                secretProcess.write(secretProcess.pendingSecret);
+                secretProcess.secretWritten = true;
+                secretProcess.stdinEnabled = false;
+            }
+        }
+        onExited: (exitCode, exitStatus) => {
+            const text = secretOutput.text;
+            const callback = secretProcess.currentCallback;
+            secretProcess.currentCallback = null;
+            secretProcess.pendingSecret = "";
+            secretProcess.secretWritten = false;
+            secretProcess.stdinEnabled = false;
+            if (callback) callback(text, exitCode);
+            if (root.pendingSecretAction) {
+                const pending = root.pendingSecretAction;
+                root.pendingSecretAction = null;
+                root.runSecretAction(pending.args, pending.secret, pending.callback);
             }
         }
     }

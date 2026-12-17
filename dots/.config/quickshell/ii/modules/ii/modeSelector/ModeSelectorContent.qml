@@ -13,15 +13,44 @@ Item {
     id: root
     signal closeRequested()
 
+    property bool selectorOpen: false
+    property var unlockedIds: ({})
+
+    property bool passwordPromptVisible: false
+    property string passwordProfileId: ""
+    property string passwordAction: ""
+    property bool passwordError: false
+    property bool passwordBusy: false
+
+    property bool setPasswordPromptVisible: false
+    property string setPasswordProfileId: ""
+    property bool setPasswordError: false
+    property bool setPasswordBusy: false
+
+    readonly property bool dialogOpen: root.passwordPromptVisible || root.setPasswordPromptVisible
+
     // Closing the selector should not throw away the current draft either.
     onCloseRequested: {
+        if (root.passwordPromptVisible) {
+            root.cancelPasswordPrompt();
+            return;
+        }
+        if (root.setPasswordPromptVisible) {
+            root.cancelSetPasswordPrompt();
+            return;
+        }
         if (root.dirty && !root.busy) root.saveDraft();
+    }
+
+    onSelectorOpenChanged: {
+        if (root.selectorOpen) root.prepareForOpen();
+        else root.lockSensitiveState();
     }
 
     focus: true
     Keys.onPressed: event => {
         if (event.key === Qt.Key_Escape) {
-            root.closeRequested();
+            root.handleEscape();
             event.accepted = true;
         }
     }
@@ -31,6 +60,75 @@ Item {
     property bool dirty: false
     property bool busy: false
     property bool deleteArmed: false
+
+    function handleEscape() {
+        if (root.passwordPromptVisible) {
+            root.cancelPasswordPrompt();
+        } else if (root.setPasswordPromptVisible) {
+            root.cancelSetPasswordPrompt();
+        } else {
+            root.closeRequested();
+        }
+    }
+
+    function profileLocked(profile) {
+        return profile?.hasPassword === true;
+    }
+
+    function isProfileAccessible(profile) {
+        if (!profile) return false;
+        return !root.profileLocked(profile) || root.unlockedIds[profile.id] === true;
+    }
+
+    function profileDisplayName(profile) {
+        if (!profile) return "";
+        if (profile.privacy === true && profile.privacyHideName === true) return "----";
+        return profile.name ?? "";
+    }
+
+    function passwordTargetName() {
+        const profile = ProfileManager.profileById(root.passwordProfileId);
+        return profile ? root.profileDisplayName(profile) : "";
+    }
+
+    function lockSensitiveState() {
+        root.unlockedIds = ({});
+        root.cancelPasswordPrompt();
+        root.cancelSetPasswordPrompt();
+        root.deleteArmed = false;
+    }
+
+    function prepareForOpen() {
+        root.unlockedIds = ({});
+        root.cancelPasswordPrompt();
+        root.cancelSetPasswordPrompt();
+        const current = ProfileManager.profileById(root.selectedId);
+        if (!root.isProfileAccessible(current)) {
+            root.selectedId = "";
+            root.draft = null;
+            root.dirty = false;
+            root.deleteArmed = false;
+        }
+        root.ensureInitialSelection();
+    }
+
+    function ensureInitialSelection() {
+        if (ProfileManager.profileList.length === 0) return;
+        if (root.selectedId.length > 0 && ProfileManager.profileById(root.selectedId)) return;
+        const active = ProfileManager.profileById(ProfileManager.activeId);
+        if (active && root.isProfileAccessible(active)) {
+            root.selectProfile(active.id);
+            return;
+        }
+        const firstAccessible = ProfileManager.profileList.find(profile => root.isProfileAccessible(profile));
+        if (firstAccessible) {
+            root.selectProfile(firstAccessible.id);
+            return;
+        }
+        root.selectedId = "";
+        root.draft = null;
+        root.dirty = false;
+    }
 
     function cloneProfile(profile) {
         return JSON.parse(JSON.stringify(profile));
@@ -43,6 +141,133 @@ Item {
         root.draft = root.cloneProfile(profile);
         root.dirty = false;
         root.deleteArmed = false;
+    }
+
+    function requestProfileAccess(profileId, action) {
+        const profile = ProfileManager.profileById(profileId);
+        if (!profile) return;
+        if (!root.isProfileAccessible(profile)) {
+            root.openPasswordPrompt(profileId, action);
+            return;
+        }
+        if (action === "apply") {
+            if (!root.draft || root.draft.id !== profileId) root.loadProfile(profileId);
+            root.applyDraftAuthorized();
+        } else {
+            root.selectProfile(profileId);
+        }
+    }
+
+    function openPasswordPrompt(profileId, action) {
+        root.passwordProfileId = profileId;
+        root.passwordAction = action;
+        root.passwordError = false;
+        root.passwordBusy = false;
+        passwordField.text = "";
+        root.passwordPromptVisible = true;
+        Qt.callLater(() => passwordField.forceActiveFocus());
+    }
+
+    function cancelPasswordPrompt() {
+        root.passwordPromptVisible = false;
+        root.passwordProfileId = "";
+        root.passwordAction = "";
+        root.passwordError = false;
+        root.passwordBusy = false;
+        passwordField.text = "";
+    }
+
+    function submitPassword() {
+        if (root.passwordBusy || !root.passwordPromptVisible) return;
+        if (root.passwordProfileId.length === 0) return;
+        const password = passwordField.text;
+        if (password.length === 0) {
+            root.passwordError = true;
+            return;
+        }
+        root.passwordBusy = true;
+        root.passwordError = false;
+        const profileId = root.passwordProfileId;
+        const action = root.passwordAction;
+        ProfileManager.verifyPassword(profileId, password, (valid, exitCode) => {
+            root.passwordBusy = false;
+            if (!valid) {
+                root.passwordError = true;
+                passwordField.selectAll();
+                passwordField.forceActiveFocus();
+                return;
+            }
+            root.unlockedIds = Object.assign({}, root.unlockedIds, { [profileId]: true });
+            root.cancelPasswordPrompt();
+            if (action === "apply") {
+                if (!root.draft || root.draft.id !== profileId) {
+                    root.loadProfile(profileId);
+                }
+                root.applyDraftAuthorized();
+            } else {
+                root.selectProfile(profileId);
+            }
+        });
+    }
+
+    function openSetPasswordDialog() {
+        if (!root.draft) return;
+        root.setPasswordProfileId = root.draft.id;
+        root.setPasswordError = false;
+        root.setPasswordBusy = false;
+        setPasswordField.text = "";
+        setPasswordConfirmField.text = "";
+        root.setPasswordPromptVisible = true;
+        Qt.callLater(() => setPasswordField.forceActiveFocus());
+    }
+
+    function cancelSetPasswordPrompt() {
+        root.setPasswordPromptVisible = false;
+        root.setPasswordProfileId = "";
+        root.setPasswordError = false;
+        root.setPasswordBusy = false;
+        setPasswordField.text = "";
+        setPasswordConfirmField.text = "";
+    }
+
+    function submitSetPassword() {
+        if (root.setPasswordBusy || !root.setPasswordPromptVisible) return;
+        if (root.setPasswordProfileId.length === 0) return;
+        const password = setPasswordField.text;
+        if (password.length === 0 || password !== setPasswordConfirmField.text) {
+            root.setPasswordError = true;
+            return;
+        }
+        root.setPasswordBusy = true;
+        root.setPasswordError = false;
+        const profileId = root.setPasswordProfileId;
+        ProfileManager.setProfilePassword(profileId, password, (updated, exitCode) => {
+            root.setPasswordBusy = false;
+            if (exitCode !== 0 || !updated || updated.error) {
+                root.setPasswordError = true;
+                return;
+            }
+            root.unlockedIds = Object.assign({}, root.unlockedIds, { [profileId]: true });
+            if (root.draft && root.draft.id === profileId) {
+                root.draft = Object.assign({}, root.draft, { hasPassword: updated.hasPassword === true });
+            }
+            root.cancelSetPasswordPrompt();
+        });
+    }
+
+    function clearProfilePassword() {
+        if (!root.draft || !root.draft.hasPassword) return;
+        const profileId = root.draft.id;
+        root.busy = true;
+        ProfileManager.clearProfilePassword(profileId, (updated, exitCode) => {
+            root.busy = false;
+            if (exitCode === 0 && updated && !updated.error) {
+                if (root.draft && root.draft.id === profileId) {
+                    root.draft = Object.assign({}, root.draft, { hasPassword: false });
+                }
+                root.unlockedIds = Object.assign({}, root.unlockedIds, { [profileId]: true });
+            }
+        });
     }
 
     function selectProfile(profileId) {
@@ -100,6 +325,16 @@ Item {
     }
 
     function applyDraft() {
+        if (!root.draft) return;
+        if (!root.isProfileAccessible(root.draft)) {
+            root.openPasswordPrompt(root.draft.id, "apply");
+            return;
+        }
+        root.applyDraftAuthorized();
+    }
+
+    function applyDraftAuthorized() {
+        if (!root.draft) return;
         root.saveDraft(() => {
             root.busy = true;
             ProfileManager.applyProfile(root.draft.id, (text, exitCode) => {
@@ -264,14 +499,15 @@ Item {
     Connections {
         target: ProfileManager
         function onProfileListChanged() {
+            if (!root.selectorOpen) return;
             if (ProfileManager.profileList.length === 0) return;
             if (root.selectedId.length === 0 || !ProfileManager.profileById(root.selectedId)) {
-                root.selectProfile(ProfileManager.activeId || ProfileManager.profileList[0].id);
+                root.ensureInitialSelection();
                 return;
             }
             if (!root.dirty) {
                 const profile = ProfileManager.profileById(root.selectedId);
-                if (profile) {
+                if (profile && root.isProfileAccessible(profile)) {
                     root.draft = root.cloneProfile(profile);
                 }
             }
@@ -279,9 +515,7 @@ Item {
     }
 
     Component.onCompleted: {
-        if (ProfileManager.profileList.length > 0) {
-            root.selectProfile(ProfileManager.activeId || ProfileManager.profileList[0].id);
-        }
+        if (root.selectorOpen) root.prepareForOpen();
     }
 
     Timer {
@@ -356,7 +590,7 @@ Item {
         anchors.centerIn: parent
         z: 1
         implicitWidth: Math.min(parent.width - 80, 1240)
-        implicitHeight: Math.min(parent.height - 80, 900)
+        implicitHeight: Math.min(parent.height - 40, 1000)
         radius: Appearance.rounding.screenRounding - Appearance.sizes.hyprlandGapsOut + 1
         color: Appearance.colors.colLayer0
         border.width: 1
@@ -364,7 +598,7 @@ Item {
 
         Keys.onPressed: event => {
             if (event.key === Qt.Key_Escape) {
-                root.closeRequested();
+                root.handleEscape();
                 event.accepted = true;
             }
         }
@@ -481,7 +715,7 @@ Item {
                             toggled: root.selectedId === profileCard.modelData.id
                             colBackground: Appearance.colors.colLayer1
                             colBackgroundToggled: Appearance.colors.colSecondaryContainer
-                            onClicked: root.selectProfile(profileCard.modelData.id)
+                            onClicked: root.requestProfileAccess(profileCard.modelData.id, "select")
 
                             contentItem: RowLayout {
                                 anchors {
@@ -507,7 +741,7 @@ Item {
 
                                         StyledText {
                                             Layout.fillWidth: true
-                                            text: profileCard.modelData.name
+                                            text: root.profileDisplayName(profileCard.modelData)
                                             color: root.selectedId === profileCard.modelData.id
                                                 ? Appearance.colors.colOnSecondaryContainer
                                                 : Appearance.colors.colOnSurface
@@ -516,6 +750,15 @@ Item {
                                                 pixelSize: Appearance.font.pixelSize.normal
                                             }
                                             elide: Text.ElideRight
+                                        }
+
+                                        MaterialSymbol {
+                                            visible: profileCard.modelData.hasPassword === true
+                                            text: "lock"
+                                            iconSize: 16
+                                            color: root.selectedId === profileCard.modelData.id
+                                                ? Appearance.colors.colOnSecondaryContainer
+                                                : Appearance.colors.colSubtext
                                         }
 
                                         MaterialSymbol {
@@ -549,6 +792,18 @@ Item {
                                         StyledText {
                                             visible: profileCard.modelData.floatingImages
                                             text: "• floating"
+                                            color: Appearance.colors.colSubtext
+                                            font.pixelSize: Appearance.font.pixelSize.smaller
+                                        }
+                                        StyledText {
+                                            visible: profileCard.modelData.privacy === true
+                                            text: "• private"
+                                            color: Appearance.colors.colSubtext
+                                            font.pixelSize: Appearance.font.pixelSize.smaller
+                                        }
+                                        StyledText {
+                                            visible: profileCard.modelData.isolated === true
+                                            text: "• isolated"
                                             color: Appearance.colors.colSubtext
                                             font.pixelSize: Appearance.font.pixelSize.smaller
                                         }
@@ -586,6 +841,57 @@ Item {
                         Binding on text {
                             value: root.draft?.name ?? ""
                         }
+                    }
+
+                    StyledText {
+                        text: Translation.tr("Privacy & access")
+                        color: Appearance.colors.colSubtext
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        ToggleChip {
+                            label: Translation.tr("Privacy")
+                            iconName: "visibility_off"
+                            value: root.draft?.privacy === true
+                            onClicked: {
+                                const enable = !(root.draft?.privacy === true);
+                                root.updateDraft(enable ? { privacy: true } : { privacy: false, privacyHideName: false });
+                            }
+                        }
+                        ToggleChip {
+                            label: Translation.tr("Hide name")
+                            iconName: "label_off"
+                            value: root.draft?.privacy === true && root.draft?.privacyHideName === true
+                            enabled: root.draft?.privacy === true
+                            onClicked: root.updateDraft({ privacyHideName: !(root.draft?.privacyHideName === true) })
+                        }
+                        ToggleChip {
+                            label: Translation.tr("Isolated")
+                            iconName: "shield"
+                            value: root.draft?.isolated === true
+                            onClicked: root.updateDraft({ isolated: !(root.draft?.isolated === true) })
+                        }
+                        ActionChip {
+                            label: root.draft?.hasPassword === true ? Translation.tr("Change password") : Translation.tr("Set password")
+                            iconName: "key"
+                            onClicked: root.openSetPasswordDialog()
+                        }
+                        ActionChip {
+                            visible: root.draft?.hasPassword === true
+                            label: Translation.tr("Remove password")
+                            iconName: "lock_open"
+                            onClicked: root.clearProfilePassword()
+                        }
+                    }
+                    StyledText {
+                        Layout.fillWidth: true
+                        text: Translation.tr("Privacy hides the preview photo and can mask the mode name. Isolated gives this mode its own browser session, separate from your normal logins.")
+                        color: Appearance.colors.colSubtext
+                        font.pixelSize: Appearance.font.pixelSize.smaller
+                        wrapMode: Text.Wrap
                     }
 
                     StyledText {
@@ -882,7 +1188,7 @@ Item {
                             implicitHeight: 36
                             horizontalPadding: 14
                             buttonRadius: Appearance.rounding.small
-                            enabled: ProfileManager.profileList.length > 1 && !root.busy
+                            enabled: ProfileManager.profileList.length > 1 && !root.busy && root.draft !== null
                             colBackground: root.deleteArmed ? Appearance.colors.colErrorContainer : Appearance.colors.colLayer2
                             onClicked: root.deleteMode()
 
@@ -909,7 +1215,7 @@ Item {
                             implicitHeight: 36
                             horizontalPadding: 14
                             buttonRadius: Appearance.rounding.small
-                            enabled: !root.busy
+                            enabled: !root.busy && root.draft !== null
                             onClicked: root.saveDraft()
 
                             contentItem: StyledText {
@@ -925,7 +1231,7 @@ Item {
                             horizontalPadding: 16
                             buttonRadius: Appearance.rounding.small
                             toggled: true
-                            enabled: !root.busy
+                            enabled: !root.busy && root.draft !== null
                             onClicked: root.applyDraft()
 
                             contentItem: StyledText {
@@ -937,6 +1243,322 @@ Item {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Rectangle {
+        id: passwordDialog
+        anchors.fill: parent
+        z: 100
+        visible: root.passwordPromptVisible
+        color: "#88000000"
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
+            onClicked: {}
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 80, 440)
+            height: passwordLayout.implicitHeight + 40
+            radius: Appearance.rounding.normal
+            color: Appearance.colors.colLayer1
+            border.width: 1
+            border.color: Appearance.colors.colLayer0Border
+
+            StyledRectangularShadow {
+                target: parent
+                z: -1
+            }
+
+            ColumnLayout {
+                id: passwordLayout
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    top: parent.top
+                    margins: 20
+                }
+                spacing: 10
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    MaterialSymbol {
+                        text: "lock"
+                        iconSize: 24
+                        color: Appearance.colors.colPrimary
+                    }
+                    StyledText {
+                        Layout.fillWidth: true
+                        text: Translation.tr("Password required")
+                        color: Appearance.colors.colOnSurface
+                        font {
+                            weight: Font.Medium
+                            pixelSize: Appearance.font.pixelSize.larger
+                        }
+                    }
+                }
+
+                StyledText {
+                    Layout.fillWidth: true
+                    text: Translation.tr("Enter the password to access \"%1\"").arg(root.passwordTargetName())
+                    color: Appearance.colors.colSubtext
+                    font.pixelSize: Appearance.font.pixelSize.small
+                    wrapMode: Text.Wrap
+                }
+
+                ToolbarTextField {
+                    id: passwordField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    Layout.fillHeight: false
+                    placeholderText: Translation.tr("Password")
+                    echoMode: TextInput.Password
+                    inputMethodHints: Qt.ImhSensitiveData
+                    onTextChanged: root.passwordError = false
+                    onAccepted: root.submitPassword()
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Escape) {
+                            root.cancelPasswordPrompt();
+                            event.accepted = true;
+                        }
+                    }
+                }
+
+                StyledText {
+                    visible: root.passwordError
+                    text: Translation.tr("Incorrect password")
+                    color: Appearance.colors.colError
+                    font.pixelSize: Appearance.font.pixelSize.small
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Item {
+                        Layout.fillWidth: true
+                    }
+
+                    RippleButton {
+                        implicitHeight: 36
+                        horizontalPadding: 14
+                        buttonRadius: Appearance.rounding.small
+                        enabled: !root.passwordBusy
+                        colBackground: Appearance.colors.colLayer2
+                        onClicked: root.cancelPasswordPrompt()
+
+                        contentItem: StyledText {
+                            anchors.centerIn: parent
+                            text: Translation.tr("Cancel")
+                            color: Appearance.colors.colOnSurface
+                            font.pixelSize: Appearance.font.pixelSize.small
+                        }
+                    }
+
+                    RippleButton {
+                        implicitHeight: 36
+                        horizontalPadding: 16
+                        buttonRadius: Appearance.rounding.small
+                        toggled: true
+                        enabled: !root.passwordBusy
+                        onClicked: root.submitPassword()
+
+                        contentItem: StyledText {
+                            anchors.centerIn: parent
+                            text: root.passwordBusy ? Translation.tr("Checking...") : Translation.tr("Unlock")
+                            color: Appearance.colors.colOnPrimary
+                            font.pixelSize: Appearance.font.pixelSize.small
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        id: setPasswordDialog
+        anchors.fill: parent
+        z: 100
+        visible: root.setPasswordPromptVisible
+        color: "#88000000"
+
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
+            onClicked: {}
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 80, 440)
+            height: setPasswordLayout.implicitHeight + 40
+            radius: Appearance.rounding.normal
+            color: Appearance.colors.colLayer1
+            border.width: 1
+            border.color: Appearance.colors.colLayer0Border
+
+            StyledRectangularShadow {
+                target: parent
+                z: -1
+            }
+
+            ColumnLayout {
+                id: setPasswordLayout
+                anchors {
+                    left: parent.left
+                    right: parent.right
+                    top: parent.top
+                    margins: 20
+                }
+                spacing: 10
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    MaterialSymbol {
+                        text: "key"
+                        iconSize: 24
+                        color: Appearance.colors.colPrimary
+                    }
+                    StyledText {
+                        Layout.fillWidth: true
+                        text: Translation.tr("Set mode password")
+                        color: Appearance.colors.colOnSurface
+                        font {
+                            weight: Font.Medium
+                            pixelSize: Appearance.font.pixelSize.larger
+                        }
+                    }
+                }
+
+                StyledText {
+                    Layout.fillWidth: true
+                    text: Translation.tr("A password will be required before this mode can be selected or applied.")
+                    color: Appearance.colors.colSubtext
+                    font.pixelSize: Appearance.font.pixelSize.small
+                    wrapMode: Text.Wrap
+                }
+
+                ToolbarTextField {
+                    id: setPasswordField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    Layout.fillHeight: false
+                    placeholderText: Translation.tr("New password")
+                    echoMode: TextInput.Password
+                    inputMethodHints: Qt.ImhSensitiveData
+                    onTextChanged: root.setPasswordError = false
+                    onAccepted: setPasswordConfirmField.forceActiveFocus()
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Escape) {
+                            root.cancelSetPasswordPrompt();
+                            event.accepted = true;
+                        }
+                    }
+                }
+
+                ToolbarTextField {
+                    id: setPasswordConfirmField
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 38
+                    Layout.fillHeight: false
+                    placeholderText: Translation.tr("Confirm password")
+                    echoMode: TextInput.Password
+                    inputMethodHints: Qt.ImhSensitiveData
+                    onTextChanged: root.setPasswordError = false
+                    onAccepted: root.submitSetPassword()
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Escape) {
+                            root.cancelSetPasswordPrompt();
+                            event.accepted = true;
+                        }
+                    }
+                }
+
+                StyledText {
+                    visible: root.setPasswordError
+                    text: Translation.tr("Passwords must be identical and cannot be empty")
+                    color: Appearance.colors.colError
+                    font.pixelSize: Appearance.font.pixelSize.small
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Item {
+                        Layout.fillWidth: true
+                    }
+
+                    RippleButton {
+                        implicitHeight: 36
+                        horizontalPadding: 14
+                        buttonRadius: Appearance.rounding.small
+                        enabled: !root.setPasswordBusy
+                        colBackground: Appearance.colors.colLayer2
+                        onClicked: root.cancelSetPasswordPrompt()
+
+                        contentItem: StyledText {
+                            anchors.centerIn: parent
+                            text: Translation.tr("Cancel")
+                            color: Appearance.colors.colOnSurface
+                            font.pixelSize: Appearance.font.pixelSize.small
+                        }
+                    }
+
+                    RippleButton {
+                        implicitHeight: 36
+                        horizontalPadding: 16
+                        buttonRadius: Appearance.rounding.small
+                        toggled: true
+                        enabled: !root.setPasswordBusy
+                        onClicked: root.submitSetPassword()
+
+                        contentItem: StyledText {
+                            anchors.centerIn: parent
+                            text: root.setPasswordBusy ? Translation.tr("Saving...") : Translation.tr("Save password")
+                            color: Appearance.colors.colOnPrimary
+                            font.pixelSize: Appearance.font.pixelSize.small
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    component ActionChip: RippleButton {
+        id: chip
+        required property string label
+        required property string iconName
+
+        implicitHeight: 34
+        implicitWidth: chipContent.implicitWidth + 24
+        buttonRadius: height / 2
+        colBackground: Appearance.colors.colLayer1
+        colBackgroundHover: Appearance.colors.colLayer1Hover
+        colRipple: Appearance.colors.colLayer1Active
+
+        contentItem: RowLayout {
+            id: chipContent
+            anchors.centerIn: parent
+            spacing: 5
+
+            MaterialSymbol {
+                text: chip.iconName
+                iconSize: 16
+                color: Appearance.colors.colOnSurfaceVariant
+            }
+            StyledText {
+                text: chip.label
+                color: Appearance.colors.colOnSurfaceVariant
+                font.pixelSize: Appearance.font.pixelSize.smaller
             }
         }
     }

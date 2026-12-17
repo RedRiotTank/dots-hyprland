@@ -44,7 +44,8 @@ Scope {
 
         Keys.onPressed: event => {
             if (event.key === Qt.Key_Escape) {
-                root.open = false;
+                if (!content.dialogOpen) root.open = false;
+                else content.handleEscape();
                 event.accepted = true;
             }
         }
@@ -52,12 +53,16 @@ Scope {
         Shortcut {
             sequence: "Escape"
             context: Qt.WindowShortcut
-            onActivated: root.open = false
+            onActivated: {
+                if (!content.dialogOpen) root.open = false;
+                else content.handleEscape();
+            }
         }
 
         ModeSelectorContent {
             id: content
             anchors.fill: parent
+            selectorOpen: root.open
             onCloseRequested: root.open = false
         }
     }

@@ -24,10 +24,14 @@ from __future__ import annotations
 import base64
 import configparser
 import filecmp
+import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -68,11 +72,27 @@ VESKTOP_BLOCK_START = "/* >>> illogical-impulse vesktop background >>> */"
 VESKTOP_BLOCK_END = "/* <<< illogical-impulse vesktop background <<< */"
 SPOTIFAST_APP_DIR = HOME / ".config" / "spotifast"
 SPOTIFAST_BACKGROUND_FILE = SPOTIFAST_APP_DIR / "background-image"
+BROWSER_WRAPPER = HOME / ".config" / "hypr" / "custom" / "scripts" / "browser-mode.sh"
+USER_APPLICATIONS_DIR = HOME / ".local" / "share" / "applications"
+BROWSER_DESKTOP_FILES = (
+    "zen.desktop",
+    "firefox.desktop",
+    "librewolf.desktop",
+    "google-chrome.desktop",
+    "chromium.desktop",
+    "brave-browser.desktop",
+    "microsoft-edge.desktop",
+    "opera.desktop",
+    "vivaldi-stable.desktop",
+)
+BROWSER_DESKTOP_MARKER = "# Managed by illogical-impulse desktop modes (isolated browser sessions)."
 
 TAB_KEYS = ("ai", "translator", "anime", "social", "lyrics")
 DEFAULT_TABS = {key: True for key in TAB_KEYS}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif"}
 STICKER_SLOT_KEYS = tuple(f"floatingImage{index}" for index in range(1, 13))
+PASSWORD_SCHEME = "pbkdf2_sha256"
+PASSWORD_ITERATIONS = 200_000
 
 
 def load_json(path: Path, fallback):
@@ -534,6 +554,161 @@ def normalize_number(value, fallback: float) -> float:
         return fallback
 
 
+def hash_password(password: str) -> str:
+    """Return a salted PBKDF2 hash; the plain password is never stored."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        PASSWORD_ITERATIONS,
+    )
+    return f"{PASSWORD_SCHEME}${PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        scheme, iterations_text, salt_hex, digest_hex = stored.split("$", 3)
+        if scheme != PASSWORD_SCHEME:
+            return False
+        iterations = int(iterations_text)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    actual = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt,
+        iterations,
+    )
+    return hmac.compare_digest(actual, expected)
+
+
+def read_secret() -> str:
+    """Read a password from stdin, keeping it out of the process arguments."""
+    value = sys.stdin.read()
+    if value.endswith("\n"):
+        value = value[:-1]
+    if value.endswith("\r"):
+        value = value[:-1]
+    return value
+
+
+def profile_payload(profile: dict) -> dict:
+    """Return the public profile shape used by Quickshell.
+
+    The password hash stays in profiles.json and is only exposed as a boolean.
+    """
+    public = {key: value for key, value in profile.items() if key != "passwordHash"}
+    public["hasPassword"] = bool(profile.get("passwordHash"))
+    return public
+
+
+def _desktop_exec_quote(arg: str) -> str:
+    field_codes = {"%u", "%U", "%f", "%F", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
+    if arg in field_codes:
+        return arg
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+=,~-]+", arg):
+        return arg
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _rewrite_desktop_exec(content: str) -> str:
+    """Point a browser desktop file at browser-mode.sh while preserving actions."""
+    wrapper = str(BROWSER_WRAPPER)
+    output = []
+    for line in content.splitlines():
+        if line.startswith("Exec="):
+            value = line[len("Exec="):].strip()
+            try:
+                tokens = shlex.split(value)
+            except ValueError:
+                tokens = []
+            if tokens:
+                index = 0
+                while index < len(tokens) and tokens[index] == "env":
+                    index += 1
+                while index < len(tokens) and "=" in tokens[index]:
+                    index += 1
+                if index < len(tokens):
+                    binary = tokens[index]
+                    rest = tokens[:index] + tokens[index + 1:]
+                    if binary.startswith("/") or re.fullmatch(r"[A-Za-z0-9_.+-]+", binary):
+                        new_tokens = [wrapper, "--exec", binary] + rest
+                        output.append("Exec=" + " ".join(_desktop_exec_quote(token) for token in new_tokens))
+                        continue
+        output.append(line)
+    return "\n".join(output) + ("\n" if content.endswith("\n") else "")
+
+
+def ensure_browser_launchers() -> list[str]:
+    """Install per-user desktop overrides so xdg-open/launchers use isolation.
+
+    Browsers are only actually isolated when the active desktop mode has
+    ``isolated`` enabled; otherwise browser-mode.sh launches them normally.
+    Existing user-owned desktop files are never overwritten.
+    """
+    if not BROWSER_WRAPPER.is_file():
+        return []
+    system_dirs = [
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+    ]
+    written = []
+    try:
+        USER_APPLICATIONS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return []
+
+    for desktop_name in BROWSER_DESKTOP_FILES:
+        target = USER_APPLICATIONS_DIR / desktop_name
+        existing = ""
+        if target.exists():
+            try:
+                existing = target.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if BROWSER_DESKTOP_MARKER not in existing:
+                continue
+
+        source = None
+        for folder in system_dirs:
+            candidate = folder / desktop_name
+            if candidate.is_file():
+                source = candidate
+                break
+        if source is None:
+            continue
+        try:
+            source_text = source.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if "\nExec=" not in "\n" + source_text:
+            continue
+        rewritten = _rewrite_desktop_exec(source_text)
+        if rewritten == source_text:
+            continue
+        new_content = BROWSER_DESKTOP_MARKER + "\n" + rewritten
+        if existing == new_content:
+            continue
+        try:
+            target.write_text(new_content, encoding="utf-8")
+            written.append(str(target))
+        except OSError:
+            continue
+
+    if written and shutil.which("update-desktop-database"):
+        subprocess.run(
+            ["update-desktop-database", str(USER_APPLICATIONS_DIR)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    return written
+
+
 def normalize_stickers(stickers) -> dict:
     """Normalize the per-profile floating-image layout."""
     result = {"open": [], "entries": {}}
@@ -669,9 +844,14 @@ def normalize_profile(profile_id: str, profile: dict) -> dict:
     vesktop_enabled = bool(profile.get("vesktopBackgroundEnabled", True))
     spotifast_enabled = bool(profile.get("spotifastBackgroundEnabled", True))
     notification_enabled = bool(profile.get("notificationImageEnabled", True))
+    privacy = bool(profile.get("privacy", False))
     return {
         "id": profile_id,
         "name": profile.get("name") or profile_id,
+        "passwordHash": str(profile.get("passwordHash") or ""),
+        "privacy": privacy,
+        "privacyHideName": privacy and bool(profile.get("privacyHideName", False)),
+        "isolated": bool(profile.get("isolated", False)),
         "wallpaperFolder": folder,
         "wallpaper": wallpaper,
         "preview": wallpaper,
@@ -799,7 +979,10 @@ def load_profiles() -> dict:
 def list_payload(data: dict) -> dict:
     return {
         "active": data["active"],
-        "profiles": [data["profiles"][profile_id] for profile_id in sorted(data["profiles"])],
+        "profiles": [
+            profile_payload(data["profiles"][profile_id])
+            for profile_id in sorted(data["profiles"])
+        ],
     }
 
 
@@ -860,6 +1043,7 @@ def apply_profile(data: dict, profile_id: str, run_switchwall: bool = True) -> d
     update_vesktop(profile)
     update_spotifast(profile)
     write_stickers_to_states(profile)
+    ensure_browser_launchers()
     wallpaper = profile.get("wallpaper", "")
     if run_switchwall and wallpaper and Path(wallpaper).is_file() and SWITCHWALL.is_file():
         subprocess.run(
@@ -910,7 +1094,7 @@ def update_profile(data: dict, profile_id: str, patch: dict) -> dict:
             profile[key] = patch[key]
     if isinstance(patch.get("wallpaper"), str):
         profile["wallpaper"] = patch["wallpaper"]
-    for key in ("floatingImages", "weebPolicy", "coloredIcons"):
+    for key in ("floatingImages", "weebPolicy", "coloredIcons", "privacy", "privacyHideName", "isolated"):
         if key in patch:
             profile[key] = bool(patch[key])
     if "wallpaperInterval" in patch:
@@ -929,7 +1113,40 @@ def update_profile(data: dict, profile_id: str, patch: dict) -> dict:
     if data.get("active") == profile_id:
         update_vesktop(profile)
         update_spotifast(profile)
+    ensure_browser_launchers()
     return profile
+
+
+def set_password(data: dict, profile_id: str, password: str) -> dict:
+    if profile_id not in data["profiles"]:
+        raise ValueError(f"Unknown profile: {profile_id}")
+    if not password:
+        raise ValueError("Password cannot be empty")
+    profile = data["profiles"][profile_id]
+    profile["passwordHash"] = hash_password(password)
+    data["profiles"][profile_id] = profile
+    save_json(PROFILES_FILE, data)
+    return profile
+
+
+def clear_password(data: dict, profile_id: str) -> dict:
+    if profile_id not in data["profiles"]:
+        raise ValueError(f"Unknown profile: {profile_id}")
+    profile = data["profiles"][profile_id]
+    profile["passwordHash"] = ""
+    data["profiles"][profile_id] = profile
+    save_json(PROFILES_FILE, data)
+    return profile
+
+
+def check_password(data: dict, profile_id: str, password: str) -> bool:
+    profile = data["profiles"].get(profile_id)
+    if not profile:
+        return False
+    stored = str(profile.get("passwordHash") or "")
+    if not stored:
+        return True
+    return verify_password(password, stored)
 
 
 def delete_profile(data: dict, profile_id: str) -> dict:
@@ -1137,48 +1354,60 @@ def main() -> None:
             print(json.dumps(list_payload(data), ensure_ascii=False))
         elif command == "apply":
             profile = apply_profile(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "restore":
             # Used on session startup: restore the last active profile without
             # regenerating the whole color scheme.
             profile = apply_profile(data, data["active"], run_switchwall=False)
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "create":
             profile = create_profile(data, sys.argv[2] if len(sys.argv) > 2 else "New mode")
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "update":
             profile = update_profile(data, sys.argv[2], json.loads(sys.argv[3]))
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "delete":
             profile = delete_profile(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
+        elif command == "set-password":
+            profile = set_password(data, sys.argv[2], read_secret())
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
+        elif command == "clear-password":
+            profile = clear_password(data, sys.argv[2])
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
+        elif command == "verify-password":
+            valid = check_password(data, sys.argv[2], read_secret())
+            print(json.dumps({"valid": valid}, ensure_ascii=False))
         elif command == "set-wallpaper":
             profile = set_wallpaper(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "set-vesktop-background":
             profile = set_vesktop_background(data, sys.argv[2], sys.argv[3])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "clear-vesktop-background":
             profile = clear_vesktop_background(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "set-spotifast-background":
             profile = set_spotifast_background(data, sys.argv[2], sys.argv[3])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "clear-spotifast-background":
             profile = clear_spotifast_background(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "set-notification-image":
             profile = set_notification_image(data, sys.argv[2], sys.argv[3])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "clear-notification-image":
             profile = clear_notification_image(data, sys.argv[2])
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
         elif command == "import-sticker":
             result = import_sticker(data, sys.argv[2], sys.argv[3])
             print(json.dumps(result, ensure_ascii=False))
         elif command == "rotate-wallpaper":
             profile = rotate_wallpaper(data, sys.argv[2] if len(sys.argv) > 2 else None)
-            print(json.dumps(profile, ensure_ascii=False))
+            print(json.dumps(profile_payload(profile), ensure_ascii=False))
+        elif command == "sync-browser-launchers":
+            launchers = ensure_browser_launchers()
+            print(json.dumps({"ok": True, "launchers": launchers}, ensure_ascii=False))
         else:
             raise ValueError(f"Unknown command: {command}")
     except Exception as error:

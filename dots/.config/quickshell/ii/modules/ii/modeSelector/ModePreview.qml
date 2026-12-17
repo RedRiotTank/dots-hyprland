@@ -1,5 +1,6 @@
 import qs.modules.common
 import qs.modules.common.widgets
+import qs.services
 import QtQuick
 import QtQuick.Layouts
 import Qt5Compat.GraphicalEffects
@@ -9,6 +10,9 @@ Item {
     property var profile: null
     property bool compact: false
     property real radius: Appearance.rounding.normal
+    readonly property bool hidePhoto: root.profile?.privacy === true
+    readonly property bool hideName: root.hidePhoto && root.profile?.privacyHideName === true
+    readonly property string displayName: root.hideName ? "----" : (root.profile?.name ?? "Mode")
 
     implicitHeight: root.compact ? 76 : 240
 
@@ -20,8 +24,9 @@ Item {
 
     StyledImage {
         id: wallpaperPreview
+        visible: !root.hidePhoto
         anchors.fill: parent
-        source: root.profile?.wallpaper ?? ""
+        source: root.hidePhoto ? "" : (root.profile?.wallpaper ?? "")
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         cache: false
@@ -36,6 +41,33 @@ Item {
     }
 
     Rectangle {
+        visible: root.hidePhoto
+        anchors.fill: parent
+        radius: root.radius
+        color: Appearance.colors.colLayer2
+
+        ColumnLayout {
+            anchors.centerIn: parent
+            spacing: root.compact ? 1 : 5
+
+            MaterialSymbol {
+                Layout.alignment: Qt.AlignHCenter
+                text: "visibility_off"
+                iconSize: root.compact ? 18 : 34
+                color: Appearance.colors.colSubtext
+            }
+            StyledText {
+                visible: !root.compact
+                Layout.alignment: Qt.AlignHCenter
+                text: Translation.tr("Private mode")
+                color: Appearance.colors.colSubtext
+                font.pixelSize: Appearance.font.pixelSize.small
+            }
+        }
+    }
+
+    Rectangle {
+        visible: !root.hidePhoto
         anchors.fill: parent
         radius: root.radius
         color: "#00000022"
@@ -62,7 +94,7 @@ Item {
 
             StyledText {
                 Layout.fillWidth: true
-                text: root.profile?.name ?? "Mode"
+                text: root.displayName
                 color: "white"
                 font {
                     pixelSize: root.compact ? Appearance.font.pixelSize.smaller : Appearance.font.pixelSize.small
